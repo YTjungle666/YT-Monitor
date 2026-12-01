@@ -61,6 +61,16 @@ critical = 1
 for_secs = 120
 
 [[rules]]
+name = "switch_down"
+title = "交换机不可达"
+kind = "threshold"
+metric = "switch.up"
+hosts = ["switch:*"]
+op = "lt"
+critical = 1
+for_secs = 120
+
+[[rules]]
 name = "guest_stopped"
 title = "CT/VM 已停止"
 kind = "threshold"

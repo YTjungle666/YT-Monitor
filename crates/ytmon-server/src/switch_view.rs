@@ -55,7 +55,9 @@ fn apply_metric(port: &mut PortView, metric: &str, value: f64) {
 }
 
 fn parse_labels(raw: &str) -> Vec<(&str, &str)> {
-    raw.split(',').filter_map(|p| p.split_once('=')).collect()
+    raw.split(['|', ','])
+        .filter_map(|p| p.split_once('='))
+        .collect()
 }
 
 /// Project switch series into the API shape.
@@ -97,7 +99,9 @@ fn collect_ports(all: &[(String, f64)]) -> BTreeMap<String, BTreeMap<u32, PortVi
                 ..PortView::default()
             });
         if !name.is_empty() {
-            port.name = name;
+            // Series identity keeps the raw ifDescr; the dashboard shows the
+            // compact slot/port form.
+            port.name = crate::snmp_mib::port_label(&name, ifindex);
         }
         apply_metric(port, metric, *value);
     }

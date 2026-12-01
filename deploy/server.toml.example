@@ -12,6 +12,22 @@ pve_interval_secs = 300
 # 从 PVE 删除的 guest，确认缺席这么久后连同历史一起清理（0 = 关闭）
 pve_prune_absent_secs = 600
 
+# --- 交换机 SNMP（可选，只读）---
+# [[switch]]
+# name = "core-switch"
+# addr = "192.0.2.10:161"
+# user = "ytmon"
+# auth_protocol = "sha1"                  # md5 / sha1 / sha256
+# auth_password_file = "/etc/ytmon/switch.pass"  # 一行密码，600；省略=noAuthNoPriv
+# interval_secs = 60
+# ports = [15, 16]                        # 省略 = slot 0 的全部物理口
+#
+# [snmp_trap]
+# bind = "0.0.0.0:162"                    # 需要 root 绑定
+# user = "ytmon"                          # 省略 = 第一台 switch 的 user
+# auth_protocol = "sha1"                  # 省略时复用第一台 switch 的文件
+# auth_password_file = "/etc/ytmon/switch.pass"
+
 # --- 主动探测：覆盖 Windows VM / SSH 未开的 NAS ---
 probe_interval_secs = 60
 

@@ -82,6 +82,19 @@ stale_host_days = 0          # 0 = 关机的主机不丢历史
 name = "nas"
 kind = "icmp"
 addr = "192.0.2.30"
+
+# 交换机 SNMP（可选）：轮询端口流量/错包/link flap，并接收 linkDown trap
+[[switch]]
+name = "core-switch"
+addr = "192.0.2.10:161"
+user = "ytmon"
+auth_protocol = "sha1"
+auth_password_file = "/etc/ytmon/switch.pass"
+interval_secs = 60
+
+[snmp_trap]
+bind = "0.0.0.0:162"
+user = "ytmon"
 ```
 
 `/etc/ytmon/agent.toml`：

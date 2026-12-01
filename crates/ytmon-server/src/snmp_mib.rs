@@ -14,9 +14,9 @@ pub const IF_IN_DISCARDS: &[u32] = &[1, 3, 6, 1, 2, 1, 2, 2, 1, 13];
 pub const IF_IN_ERRORS: &[u32] = &[1, 3, 6, 1, 2, 1, 2, 2, 1, 14];
 pub const IF_OUT_DISCARDS: &[u32] = &[1, 3, 6, 1, 2, 1, 2, 2, 1, 19];
 pub const IF_OUT_ERRORS: &[u32] = &[1, 3, 6, 1, 2, 1, 2, 2, 1, 20];
-pub const IF_HC_IN_OCTETS: &[u32] = &[1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 1, 6];
-pub const IF_HC_OUT_OCTETS: &[u32] = &[1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 1, 10];
-pub const IF_HIGH_SPEED: &[u32] = &[1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 1, 15];
+pub const IF_HC_IN_OCTETS: &[u32] = &[1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 6];
+pub const IF_HC_OUT_OCTETS: &[u32] = &[1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 10];
+pub const IF_HIGH_SPEED: &[u32] = &[1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 15];
 
 pub const M_UP: &str = "switch.up";
 pub const M_OPER_STATUS: &str = "switch.port.oper_status";
@@ -127,19 +127,59 @@ fn last_number(s: &str) -> Option<u32> {
     best
 }
 
-/// Slot/port from a physical ifDescr such as `0/15`, `GigabitEthernet0/15` or
-/// `Slot 0 Port 15`.
+/// Slot/port from a physical ifDescr such as `0/15`, `GigabitEthernet0/15`,
+/// `Slot 0 Port 15` or `Slot: 0 Port: 15 10G - Level`.
 pub fn parse_slot_port(descr: &str) -> Option<(u32, u32)> {
     let lower = descr.to_ascii_lowercase();
     if !descr.contains('/') && !lower.contains("slot") && !lower.contains("port") {
         return None;
     }
+    let port = |marker: usize| first_number(&descr[marker + 4..]);
+    if let Some(slot_pos) = marker(&lower, "slot") {
+        let slot = first_number(&descr[slot_pos + 4..])?;
+        let port = port_marker(&lower)
+            .and_then(port)
+            .or_else(|| descr.rfind('/').and_then(|p| first_number(&descr[p + 1..])))
+            .or_else(|| last_number(descr))?;
+        return Some((slot, port));
+    }
+    // No explicit slot marker: a bare `Port 15` is slot 0; otherwise use the
+    // first number of the existing slash form (`GigabitEthernet1/0/15`).
+    if let Some(port_pos) = port_marker(&lower) {
+        return Some((0, port(port_pos)?));
+    }
     let slot = first_number(descr)?;
-    let port = match descr.rfind('/') {
-        Some(pos) => first_number(&descr[pos + 1..])?,
-        None => last_number(descr)?,
-    };
+    let port = first_number(&descr[descr.rfind('/')? + 1..])?;
     Some((slot, port))
+}
+
+/// Find an independent `word` token (not part of a vendor name).
+fn marker(lower: &str, word: &str) -> Option<usize> {
+    for (pos, _) in lower.match_indices(word) {
+        let before = lower[..pos].chars().next_back();
+        let after = lower[pos + word.len()..].chars().next();
+        let before_ok = before.is_none_or(|c| !c.is_ascii_alphanumeric());
+        let after_ok = after.is_none_or(|c| c == ':' || c == '/' || c.is_ascii_whitespace());
+        if before_ok && after_ok {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+fn port_marker(lower: &str) -> Option<usize> {
+    marker(lower, "port")
+}
+
+/// Compact display label (`0/15`) when the ifDescr has a slot/port pair.
+pub fn port_label(descr: &str, ifindex: u32) -> String {
+    if descr.is_empty() {
+        return ifindex.to_string();
+    }
+    match parse_slot_port(descr) {
+        Some((slot, port)) => format!("{slot}/{port}"),
+        None => descr.to_string(),
+    }
 }
 
 /// Ports to poll: the explicit list, else physical ports whose ifDescr says
@@ -181,8 +221,19 @@ mod tests {
         assert_eq!(parse_slot_port("0/15"), Some((0, 15)));
         assert_eq!(parse_slot_port("GigabitEthernet0/15"), Some((0, 15)));
         assert_eq!(parse_slot_port("Slot 0 Port 15"), Some((0, 15)));
+        assert_eq!(
+            parse_slot_port("Slot: 0 Port: 15 10G - Level"),
+            Some((0, 15))
+        );
+        assert_eq!(parse_slot_port("3Com Port 15"), Some((0, 15)));
         assert_eq!(parse_slot_port("GigabitEthernet1/0/15"), Some((1, 15)));
+        assert_eq!(
+            parse_slot_port("SomePortAdapter1/0/15"),
+            Some((1, 15)),
+            "a vendor name containing 'port' is not a port marker"
+        );
         assert_eq!(parse_slot_port("lo"), None);
+        assert_eq!(port_label("Vlan10", 10), "Vlan10");
     }
 
     #[test]
