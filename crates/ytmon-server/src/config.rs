@@ -20,6 +20,68 @@ pub struct AgentToken {
     pub token: String,
 }
 
+fn default_auth_protocol() -> String {
+    "sha1".to_string()
+}
+
+fn default_switch_interval() -> u64 {
+    60
+}
+
+fn default_switch_timeout() -> u64 {
+    3
+}
+
+fn default_trap_bind() -> String {
+    "0.0.0.0:162".to_string()
+}
+
+/// One SNMPv3 switch to poll (`[[switch]]`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct SwitchCfg {
+    /// Human label used by the dashboard card.
+    pub name: String,
+    /// `host` or `host:port` (default port 161).
+    pub addr: String,
+    /// SNMPv3 user name (`usmUser`).
+    pub user: String,
+    /// `md5`, `sha1` or `sha256`; defaults to `sha1`.
+    #[serde(default = "default_auth_protocol")]
+    pub auth_protocol: String,
+    /// File with the auth password on one line, mode 600. Omitted means
+    /// noAuthNoPriv (an SNMPv3 user without authentication).
+    #[serde(default)]
+    pub auth_password_file: Option<String>,
+    /// Seconds between polls (default 60).
+    #[serde(default = "default_switch_interval")]
+    pub interval_secs: u64,
+    /// Explicit ifIndex list. Omitted means "physical ports in slot 0 derived
+    /// from ifDescr", falling back to 1..=16 when no slot/port names exist.
+    #[serde(default)]
+    pub ports: Option<Vec<u32>>,
+    /// Per-request SNMP timeout, seconds (default 3).
+    #[serde(default = "default_switch_timeout")]
+    pub timeout_secs: u64,
+}
+
+/// SNMPv3 trap listener (`[snmp_trap]`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct SnmpTrapCfg {
+    /// UDP bind address (default `0.0.0.0:162`).
+    #[serde(default = "default_trap_bind")]
+    pub bind: String,
+    /// USM user accepted for traps; defaults to the first switch's user.
+    #[serde(default)]
+    pub user: Option<String>,
+    /// Auth protocol for authNoPriv traps (default `sha1`).
+    #[serde(default = "default_auth_protocol")]
+    pub auth_protocol: String,
+    /// File with the auth password. Omitted means noAuthNoPriv, or reuse the
+    /// first switch's file when one is configured.
+    #[serde(default)]
+    pub auth_password_file: Option<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct FileCfg {
     pub listen: Option<String>,
@@ -80,6 +142,12 @@ pub struct FileCfg {
     pub report_internal_iface: Option<String>,
     #[serde(default)]
     pub probes: Vec<ProbeCfg>,
+    /// One entry per switch. Empty means SNMP polling is off.
+    #[serde(rename = "switch", default)]
+    pub switches: Vec<SwitchCfg>,
+    /// Trap listener. Missing means no UDP socket is opened.
+    #[serde(default)]
+    pub snmp_trap: Option<SnmpTrapCfg>,
 }
 
 impl FileCfg {
@@ -133,6 +201,16 @@ impl FileCfg {
 
     pub fn probe_interval(&self) -> u64 {
         self.probe_interval_secs.unwrap_or(60)
+    }
+
+    /// A trap configuration needs a user: either its own or the first
+    /// switch's. Without switches and without an explicit user there is no
+    /// engine user to authenticate, so the listener stays off.
+    pub fn trap_user(&self) -> Option<String> {
+        let trap = self.snmp_trap.as_ref()?;
+        trap.user
+            .clone()
+            .or_else(|| self.switches.first().map(|s| s.user.clone()))
     }
 
     /// Content root for the `/update` page, or `None` to not mount it at all —
@@ -235,5 +313,71 @@ impl FileCfg {
             chat_id,
             labels: self.label_map(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switch_defaults_and_multiple_entries() {
+        let cfg: FileCfg = toml::from_str(
+            r#"
+            [[switch]]
+            name = "core"
+            addr = "192.0.2.10"
+            user = "monitor"
+
+            [[switch]]
+            name = "edge"
+            addr = "192.0.2.11:1161"
+            user = "monitor"
+            auth_protocol = "sha256"
+            interval_secs = 30
+            ports = [1, 2, 24]
+            "#,
+        )
+        .expect("parse switches");
+
+        assert_eq!(cfg.switches.len(), 2);
+        let first = &cfg.switches[0];
+        assert_eq!(first.auth_protocol, "sha1");
+        assert_eq!(first.interval_secs, 60);
+        assert_eq!(first.timeout_secs, 3);
+        assert!(first.auth_password_file.is_none());
+        assert!(first.ports.is_none());
+
+        let second = &cfg.switches[1];
+        assert_eq!(second.auth_protocol, "sha256");
+        assert_eq!(second.interval_secs, 30);
+        assert_eq!(second.ports.as_deref(), Some(&[1, 2, 24][..]));
+    }
+
+    #[test]
+    fn trap_defaults_to_first_switch_user() {
+        let cfg: FileCfg = toml::from_str(
+            r#"
+            [[switch]]
+            name = "core"
+            addr = "192.0.2.10"
+            user = "monitor"
+
+            [snmp_trap]
+            "#,
+        )
+        .expect("parse trap");
+
+        let trap = cfg.snmp_trap.as_ref().expect("trap section");
+        assert_eq!(trap.bind, "0.0.0.0:162");
+        assert_eq!(cfg.trap_user().as_deref(), Some("monitor"));
+    }
+
+    #[test]
+    fn missing_snmp_sections_disable_everything() {
+        let cfg: FileCfg = toml::from_str("").expect("empty config");
+        assert!(cfg.switches.is_empty());
+        assert!(cfg.snmp_trap.is_none());
+        assert!(cfg.trap_user().is_none());
     }
 }

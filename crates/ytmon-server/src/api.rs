@@ -51,6 +51,7 @@ pub fn panel_router(app: App) -> Router {
         .route("/api/latest", get(api_latest))
         .route("/api/query", get(api_query))
         .route("/api/pve/guests", get(api_pve_guests))
+        .route("/api/switch", get(api_switch))
         .route("/api/report/preview", get(api_report_preview))
         .route("/api/report/history", get(api_report_history))
         .with_state(app);
@@ -75,6 +76,7 @@ fn data_routes() -> Router<App> {
         .route("/api/latest", get(api_latest))
         .route("/api/query", get(api_query))
         .route("/api/pve/guests", get(api_pve_guests))
+        .route("/api/switch", get(api_switch))
         .route("/api/report/preview", get(api_report_preview))
         .route("/api/report/send", post(api_report_send))
         .route("/api/report/history", get(api_report_history))
@@ -422,6 +424,11 @@ async fn api_overview(State(app): State<App>) -> impl IntoResponse {
 
     let mut rows = Vec::with_capacity(by_host.len());
     for (host, items) in &by_host {
+        // Switches have their own `/api/switch` section; a host card with no
+        // CPU/memory/disk would only add a blank tile here.
+        if host.starts_with("switch:") {
+            continue;
+        }
         let get = |name: &str| items.iter().find(|(k, _)| k == name).map(|(_, v)| *v);
         let get_prefix = |prefix: &str| {
             items
@@ -531,6 +538,22 @@ async fn api_query(State(app): State<App>, Query(q): Query<RangeQuery>) -> impl 
 async fn api_pve_guests(State(app): State<App>) -> impl IntoResponse {
     let guests = app.pve_guests.read().await.clone();
     Json(serde_json::json!({"ok": true, "count": guests.len(), "guests": guests}))
+}
+
+/// Per-switch, per-port view built from the same latest table the dashboard
+/// uses. Aggregation lives in `switch_view` so this handler stays thin.
+async fn api_switch(State(app): State<App>) -> impl IntoResponse {
+    let all = match app.store.all_latest() {
+        Ok(v) => v,
+        Err(e) => return server_err(e).into_response(),
+    };
+    let seen = app.store.last_seen().unwrap_or_default();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let switches = crate::switch_view::aggregate(&all, &app.cfg.switches, &seen, now);
+    Json(serde_json::json!({"ok": true, "switches": switches})).into_response()
 }
 #[derive(serde::Deserialize)]
 struct PreviewQuery {

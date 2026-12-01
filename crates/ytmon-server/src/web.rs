@@ -58,6 +58,16 @@ h1{font-size:16px;margin:0;font-weight:600;letter-spacing:.6px}
 .bar{height:4px;background:#0b0e12;border-radius:2px;overflow:hidden;margin:0 0 10px}
 .bar:last-child{margin-bottom:0}
 .bar i{display:block;height:100%;border-radius:2px;transition:width .5s cubic-bezier(.4,0,.2,1)}
+.swgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(430px,100%),1fr));gap:11px}
+.sw table{width:100%;border-collapse:collapse;font-size:11.5px;font-variant-numeric:tabular-nums}
+.sw th{color:var(--dim2);font-weight:500;text-align:right;padding:0 0 5px;white-space:nowrap}
+.sw th:first-child,.sw td:first-child{text-align:left}
+.sw td{padding:3px 0;border-top:1px solid var(--line);color:var(--dim);white-space:nowrap}
+.sw td.num{text-align:right;color:var(--fg)}
+.sw .pname{color:var(--fg)}
+.sw .up{color:var(--ok)}
+.sw .down{color:var(--bad)}
+.sw .na{color:var(--dim2)}
 .empty{color:var(--dim);padding:40px;text-align:center;font-size:13px}
 </style></head><body>
 <header>
@@ -102,6 +112,34 @@ function card(h){
 const GROUPS=[['host','宿主机'],['vm','虚拟机'],['ct','容器']];
 const groupOf=id=>{const g=String(id||'').split(':')[0];
   return GROUPS.some(x=>x[0]===g)?g:'ct';};
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const bps=v=>v==null?'—':(v>=1e9?(v/1e9).toFixed(2)+' Gbps'
+  :v>=1e6?(v/1e6).toFixed(2)+' Mbps':v>=1e3?(v/1e3).toFixed(1)+' kbps':Math.round(v)+' bps');
+const spd=v=>v==null?'—':(v>=1000?(v/1000)+'G':v+'M');
+const cnt=v=>v==null?'—':String(v);
+function swCard(s){
+  const rows=(s.ports||[]).map(p=>{
+    const st=p.oper_status==null?'<span class="na">—</span>'
+      :(p.oper_status===1?'<span class="up">Up</span>':'<span class="down">Down</span>');
+    return '<tr><td class="pname">'+esc(p.name||p.ifindex)+'</td><td>'+st+'</td>'
+      +'<td class="num">'+spd(p.speed_mbps)+'</td>'
+      +'<td class="num">'+bps(p.rx_bps)+'</td><td class="num">'+bps(p.tx_bps)+'</td>'
+      +'<td class="num">'+cnt(p.in_errors)+'/'+cnt(p.out_errors)+'</td>'
+      +'<td class="num">'+cnt(p.flaps)+'</td></tr>';
+  }).join('');
+  return '<div class="card sw'+(s.online?'':' off')+'">'
+    +'<div class="top"><span class="name">'+esc(s.name||s.node_id)+'</span>'
+    +'<span class="dot" style="background:'+(s.online?'var(--ok)':'var(--bad)')+'"></span></div>'
+    +'<div class="sub"><span>'+esc(s.node_id||'')+'</span>'
+    +'<span class="ip">'+esc(s.ip||'—')+'</span></div>'
+    +'<table><thead><tr><th>端口</th><th>状态</th><th>速率</th><th>RX</th><th>TX</th>'
+    +'<th>错误 in/out</th><th>Flap</th></tr></thead><tbody>'+rows+'</tbody></table></div>';
+}
+function renderSwitches(list){
+  if(!list||!list.length) return '';
+  return '<div class="grp"><b>交换机</b><span>'+list.length+' 台</span></div>'
+    +'<div class="swgrid">'+list.map(swCard).join('')+'</div>';
+}
 function render(hs){
   let out='';
   for(const [key,title] of GROUPS){
@@ -114,7 +152,10 @@ function render(hs){
 }
 async function load(){
   try{
-    const d=await (await fetch('/api/overview')).json();
+    const [d,sw]=await Promise.all([
+      fetch('/api/overview').then(r=>r.json()),
+      fetch('/api/switch').then(r=>r.json()).catch(()=>({switches:[]}))
+    ]);
     const hs=d.hosts||[];
     const online=hs.filter(x=>x.online).length;
     const bad=hs.filter(x=>x.online&&Math.max(x.cpu==null?-1:x.cpu,x.mem==null?-1:x.mem,
@@ -123,7 +164,7 @@ async function load(){
     if(bad){$('alertBox').style.display='';$('alerts').textContent=bad;}
     else $('alertBox').style.display='none';
     $('stat').textContent=new Date().toLocaleTimeString('zh-CN',{hour12:false});
-    $('grid').innerHTML=render(hs);
+    $('grid').innerHTML=render(hs)+renderSwitches(sw.switches||[]);
     $('err').textContent='';
   }catch(e){$('err').textContent='加载失败：'+e.message;}
 }

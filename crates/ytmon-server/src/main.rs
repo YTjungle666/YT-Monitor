@@ -9,6 +9,8 @@
 //!   probe.rs   ICMP / TCP / HTTP active probes
 //!   pve.rs     read-only PVE discovery
 //!   alert/     rules, state machine, Telegram delivery
+//!   snmp.rs    SNMPv3 switch polling
+//!   trap.rs    SNMPv3 linkUp/linkDown receiver
 
 mod alert;
 mod api;
@@ -17,8 +19,12 @@ mod probe;
 mod pve;
 mod report;
 mod retention;
+mod snmp;
+mod snmp_mib;
 mod state;
 mod store;
+mod switch_view;
+mod trap;
 mod web;
 
 use clap::Parser;
@@ -81,6 +87,40 @@ async fn main() -> anyhow::Result<()> {
             pve_guests.clone(),
             pve_on,
         ));
+    }
+
+    let port_names = snmp::new_port_names();
+    if !cfg.switches.is_empty() {
+        tracing::info!(count = cfg.switches.len(), "snmp switch polling enabled");
+        tokio::spawn(snmp::run(
+            store.clone(),
+            cfg.switches.clone(),
+            port_names.clone(),
+        ));
+    }
+    if let Some(trap_cfg) = &cfg.snmp_trap {
+        if let Some(user) = cfg.trap_user() {
+            // The switch's trap target may reuse the polling user's password;
+            // if the trap section omits it, fall back to the first switch.
+            let auth_password_file = trap_cfg.auth_password_file.clone().or_else(|| {
+                cfg.switches
+                    .first()
+                    .and_then(|s| s.auth_password_file.clone())
+            });
+            tracing::info!(bind = %trap_cfg.bind, user = %user, "snmp trap receiver enabled");
+            tokio::spawn(trap::run(
+                store.clone(),
+                trap_cfg.bind.clone(),
+                user,
+                trap_cfg.auth_protocol.clone(),
+                auth_password_file,
+                port_names.clone(),
+            ));
+        } else {
+            tracing::warn!(
+                "snmp_trap configured but no user (and no first switch); trap receiver disabled"
+            );
+        }
     }
 
     if let Some(acfg) = cfg.alert_cfg() {
