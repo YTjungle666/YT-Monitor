@@ -69,6 +69,10 @@ pub struct PruneStats {
 #[derive(Clone)]
 pub struct Store {
     db: Arc<Database>,
+    /// On-disk path and the page-cache budget actually in effect, kept so
+    /// `/healthz` can report what this process was opened with.
+    path: Arc<str>,
+    cache_mb: u32,
 }
 
 pub struct IngestResult {
@@ -118,7 +122,22 @@ impl Store {
             w.open_table(T_DAILY)?;
         }
         w.commit()?;
-        Ok(Self { db: Arc::new(db) })
+        Ok(Self {
+            db: Arc::new(db),
+            path: Arc::from(path),
+            cache_mb,
+        })
+    }
+
+    /// The redb page-cache budget in MiB, as clamped when the store was opened.
+    pub fn cache_mb(&self) -> u32 {
+        self.cache_mb
+    }
+
+    /// Logical size of the database file. redb does not shrink the file when
+    /// rows are pruned, so this is the size on disk, not the live row count.
+    pub fn db_apparent_bytes(&self) -> Result<u64> {
+        Ok(std::fs::metadata(self.path.as_ref())?.len())
     }
 
     /// Store a batch sent by the host itself. Reaching this path is what
@@ -879,6 +898,10 @@ mod tests {
             store.history("ct:413|pve.status", 0, 2_000).unwrap(),
             vec![(1_000, 42.0)]
         );
+        // The observability fields must reflect what was actually opened, not
+        // the compile-time default.
+        assert_eq!(store.cache_mb(), 8);
+        assert!(store.db_apparent_bytes().unwrap() > 0);
 
         drop(store);
         let _ = std::fs::remove_file(&path);

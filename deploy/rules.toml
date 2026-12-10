@@ -86,3 +86,18 @@ title = "上报中断"
 kind = "stale"
 hosts = ["*"]
 for_secs = 300
+
+# CT1166 是 512 MB 容器，曾经因为 redb 页缓存把 anon 堆撑到 OOM；
+# 单独盯 anon 高水位，比通用 mem_high（mem.used_bytes）更早发现"只涨不还"。
+[[rules]]
+name = "ct1166_mem_high_water"
+title = "CT1166 内存高水位"
+kind = "threshold"
+metric = "mem.anon_bytes"
+denominator_metric = "pve.maxmem_bytes"
+hosts = ["ct:1166"]
+op = "gt"
+warning = 85
+critical = 95
+for_secs = 300
+unit = "%"

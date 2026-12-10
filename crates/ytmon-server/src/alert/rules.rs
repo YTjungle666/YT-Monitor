@@ -159,3 +159,43 @@ impl RulesFile {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The checked-in rules file is what operators copy to `/etc/ytmon`; a rule
+    /// that exists only in this test would guard nothing.
+    fn deploy_rules() -> RulesFile {
+        let text = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/rules.toml"
+        ));
+        toml::from_str(text).expect("deploy/rules.toml parses")
+    }
+
+    #[test]
+    fn ct1166_mem_high_water_guards_anon_growth() {
+        let rules = deploy_rules();
+        let rule = rules
+            .rules
+            .iter()
+            .find(|r| r.name == "ct1166_mem_high_water")
+            .expect("ct1166_mem_high_water exists in deploy/rules.toml");
+
+        assert_eq!(rule.kind, Kind::Threshold);
+        assert_eq!(rule.metric, "mem.anon_bytes");
+        assert_eq!(rule.denominator_metric.as_deref(), Some("pve.maxmem_bytes"));
+        assert_eq!(rule.op, Op::Gt);
+        assert_eq!(rule.warning, Some(85.0));
+        assert_eq!(rule.critical, Some(95.0));
+        assert_eq!(rule.for_secs, 300);
+        assert_eq!(rule.unit.as_deref(), Some("%"));
+        assert_eq!(rule.hosts, vec!["ct:1166".to_string()]);
+        assert!(rule.enabled);
+
+        // Exactly one guest: the other containers keep the generic mem_high.
+        assert!(rule.matches_host("ct:1166"));
+        assert!(!rule.matches_host("ct:1167"));
+    }
+}

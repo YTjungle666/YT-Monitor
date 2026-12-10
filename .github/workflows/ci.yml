@@ -34,6 +34,18 @@ jobs:
       # intent survives someone editing the env block.
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@v2
+      # RUSTFLAGS=-D warnings applies here too: test code is held to the same
+      # warning bar as shipped code.
+      - run: cargo test --workspace
+
   build-linux:
     runs-on: ubuntu-latest
     steps:
