@@ -132,6 +132,12 @@ critical = 90
 for_secs = 300
 ```
 
+仓库里的 `deploy/rules.toml` 还带一条 `ct1166_mem_high_water`：只匹配
+`hosts = ["ct:1166"]`，用 `mem.anon_bytes / pve.maxmem_bytes` 在 85% 警告、
+95% 严重、持续 300s 才通知，是 CT1166（512 MB 容器）的回归护栏；通用
+`mem_high` 保持不变。线上 `/etc/ytmon/rules.toml` 每 30s 重读，追加该规则
+后无需重启服务（本仓库只维护文件，不负责部署）。
+
 ## 指标
 
 ```
@@ -151,7 +157,7 @@ uptime.seconds   load.1m
 | 端点 | 说明 |
 |---|---|
 | `POST /ingest` | agent 上报，支持 `Content-Encoding: gzip`；配了 `server_token` 就要 Bearer |
-| `GET /healthz` | 存活性 + series 数，给 dead-man 探活用 |
+| `GET /healthz` | 存活性、series 数与进程/DB 内存快照，给 dead-man 探活用 |
 | `GET /api/hosts` | 已上报主机列表 |
 | `GET /api/latest?host=` | 该主机所有 series 的最新值 |
 | `GET /api/query?series=&from=&to=` | 单条 series 的时间点，自动选 raw / 1h / 1d |
@@ -159,6 +165,11 @@ uptime.seconds   load.1m
 | `GET /` | 内置看板 |
 
 `:9180`（机器面）只认 ingest 与查询；看板与图标挂在面板口，两个监听不共用路由。
+
+`/healthz` 的 `ok` / `series` 字段保持兼容不变；另附三个观测字段：`rss_bytes`
+（服务进程 RSS，读不到 `/proc` 时为 `null`）、`db_cache_mb`（当前生效的 redb
+页缓存预算 MiB）、`db_apparent_bytes`（`db` 文件逻辑大小，读不到时为 `null`；
+redb 删除行后不会自动缩容，所以它是文件大小而不是活跃数据量）。
 
 ## 在线更新（`/update`）
 
@@ -272,7 +283,8 @@ cargo fmt --all
 cargo clippy --workspace --all-targets
 ```
 
-CI 跑 fmt + clippy（`-D warnings`）+ 三平台构建；tag 触发 release 打包。
+CI 跑 fmt + clippy（`-D warnings`）+ `cargo test --workspace` + 三平台构建；tag 触发 release 打包。
+发布门禁：打 tag 前 CI 的 `cargo test --workspace` 必须绿 —— `release.yml` 只构建，不跑测试。
 
 ## 许可
 

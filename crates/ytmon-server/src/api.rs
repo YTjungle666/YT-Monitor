@@ -238,9 +238,50 @@ fn asset(bytes: &'static [u8]) -> axum::response::Response {
 
 async fn healthz(State(app): State<App>) -> impl IntoResponse {
     match app.store.series_count() {
-        Ok(n) => Json(serde_json::json!({"ok": true, "series": n})).into_response(),
+        Ok(n) => {
+            // Both are best-effort: a health check that fails because /proc is
+            // unavailable (or the DB path vanished) would defeat its purpose.
+            let rss = rss_bytes();
+            let db_bytes = app.store.db_apparent_bytes().ok();
+            Json(health_body(n, rss, app.store.cache_mb(), db_bytes)).into_response()
+        }
         Err(e) => server_err(e).into_response(),
     }
+}
+
+/// Response shape, split from the handler so the field set can be tested
+/// without a Store. `ok` and `series` predate the memory fields and keep their
+/// meaning: the first says the process can read its own store, the second is
+/// the series count.
+fn health_body(
+    series: usize,
+    rss: Option<u64>,
+    cache_mb: u32,
+    db_bytes: Option<u64>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "series": series,
+        "rss_bytes": rss,
+        "db_cache_mb": cache_mb,
+        "db_apparent_bytes": db_bytes,
+    })
+}
+
+/// `VmRSS:` from `/proc/self/status`, in kB. Kept separate from the file read
+/// so it can be tested without depending on the host's own memory use.
+fn parse_vm_rss_kb(status: &str) -> Option<u64> {
+    status.lines().find_map(|line| {
+        let rest = line.strip_prefix("VmRSS:")?;
+        rest.split_whitespace().next()?.parse().ok()
+    })
+}
+
+/// Resident set size of this process in bytes, or `None` where `/proc` is not
+/// available (non-Linux). Never an error: health checks must still answer.
+fn rss_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    parse_vm_rss_kb(&status).map(|kb| kb * 1024)
 }
 
 async fn ingest(
@@ -678,5 +719,49 @@ async fn api_report_history(
             Json(serde_json::json!({"ok": true, "months": months})).into_response()
         }
         Err(e) => server_err(e).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn health_body_keeps_legacy_fields_and_adds_memory_fields() {
+        let body = health_body(238, Some(52_428_800), 64, Some(1_048_576));
+
+        // Old consumers only look at these two; they must not move or change
+        // type when the memory fields appear next to them.
+        assert_eq!(body["ok"], Value::Bool(true));
+        assert_eq!(body["series"], Value::from(238usize));
+
+        assert_eq!(body["rss_bytes"], Value::from(52_428_800u64));
+        assert_eq!(body["db_cache_mb"], Value::from(64u32));
+        assert_eq!(body["db_apparent_bytes"], Value::from(1_048_576u64));
+    }
+
+    #[test]
+    fn health_body_renders_unavailable_measurements_as_null() {
+        let body = health_body(0, None, 8, None);
+        assert_eq!(body["ok"], Value::Bool(true));
+        assert_eq!(body["series"], Value::from(0usize));
+        assert!(body["rss_bytes"].is_null());
+        assert_eq!(body["db_cache_mb"], Value::from(8u32));
+        assert!(body["db_apparent_bytes"].is_null());
+    }
+
+    #[test]
+    fn parse_vm_rss_reads_kb_and_rejects_noise() {
+        let sample = "Name:\tytmon-server\n\
+                      VmPeak:\t   98765 kB\n\
+                      VmRSS:\t   12345 kB\n\
+                      Threads:\t4\n";
+        assert_eq!(parse_vm_rss_kb(sample), Some(12_345));
+
+        // No such field, or a field that does not hold a number, is not an
+        // error — the caller reports null.
+        assert_eq!(parse_vm_rss_kb("Name:\tytmon-server\nThreads:\t4\n"), None);
+        assert_eq!(parse_vm_rss_kb("VmRSS:\t not-a-number kB\n"), None);
     }
 }
