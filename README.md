@@ -171,6 +171,40 @@ uptime.seconds   load.1m
 页缓存预算 MiB）、`db_apparent_bytes`（`db` 文件逻辑大小，读不到时为 `null`；
 redb 删除行后不会自动缩容，所以它是文件大小而不是活跃数据量）。
 
+## 库文件回收（`compact`）
+
+redb 删除/过期行只把页标成空闲，容器盘上的文件不会变小；`db_apparent_bytes` 长期
+高于活跃数据时，用一次离线压缩把空闲页真正还回去：
+
+```bash
+# 先停服务（文件锁只有一个持有者），并确认同目录可用空间 ≥ 库文件的 20% + 128 MiB
+# 服务管理命令按发行版选：CT1166 是 Alpine + OpenRC（rc-service），
+# Debian/Ubuntu 用 systemctl
+rc-service ytmon-server stop
+/usr/local/bin/ytmon-server compact --db /var/lib/ytmon/ytmon.db
+rc-service ytmon-server start
+
+# systemd 机器等价写法
+# systemctl stop ytmon-server
+# /usr/local/bin/ytmon-server compact --db /var/lib/ytmon/ytmon.db
+# systemctl start ytmon-server
+```
+
+它会打印压缩前后的文件大小与回收字节数，成功退出码 0。`--db` 也可以省略或被
+`server.toml` 的 `db` 覆盖；缓存预算读同一个 `db_cache_mb`，不另造默认值。
+
+为什么**不能自动跑**：`Database::compact` 需要 `&mut Database` 和文件的独占锁，
+服务在跑时必然拿不到锁，而且压缩期间要搬页，在线跑等于让 ingest 卡住。所以它没有
+启动钩子、没有定时器，也不挂在 retention 或升级脚本里，只由人手动执行。
+
+安全边界：
+
+- 只打开已存在的库（`Builder::open`，不是 `create`），路径写错只会报错，不会造一个空库；
+- 先校验库存在、可读写、同目录可用空间 ≥ 库文件的 20% + 128 MiB（实测峰值：原地搬页，库 ≥ 4 MB 时文件不涨；小库最多涨一个 2 MiB region），不足时直接拒绝并说明差多少；
+- 服务在跑时明确报「DB 锁被持有，先停 ytmon-server」，不重试、不阻塞；
+- 不动 schema、表定义与 retention 行为，失败不会删除原库；
+- 它是多次提交的原地搬页，跑到一半被杀或断电可能让库需要 `repair`，所以必须停服务、别中途打断，跑完再起服务。
+
 ## 在线更新（`/update`）
 
 只读 HTTP 服务，把 `root/bin` 与 `root/install` 下的文件连同 sha256 清单一起发布，

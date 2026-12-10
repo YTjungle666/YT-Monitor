@@ -2,6 +2,8 @@
 //! serve HTTP. Every behaviour lives in its own module.
 //!
 //!   config.rs  /etc/ytmon/server.toml
+//!   cli.rs     command line: serve by default, `compact` as a subcommand
+//!   compact.rs offline page reclaim (`ytmon-server compact`)
 //!   state.rs   shared handler state
 //!   api.rs     HTTP routes + handlers
 //!   web.rs     the single HTML page
@@ -14,6 +16,8 @@
 
 mod alert;
 mod api;
+mod cli;
+mod compact;
 mod config;
 mod db_cache;
 mod probe;
@@ -32,23 +36,10 @@ use clap::Parser;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+use cli::{Args, Command};
 use config::FileCfg;
 use state::App;
 use store::Store;
-
-#[derive(Parser, Debug)]
-#[command(name = "ytmon-server", version, about = "ytmon ingest + query server")]
-struct Args {
-    /// Path to server.toml (missing file = defaults, discovery/probes off)
-    #[arg(long, default_value = "/etc/ytmon/server.toml")]
-    config: String,
-    /// Overridden by `listen` in the config file
-    #[arg(long, default_value = "0.0.0.0:9180")]
-    listen: String,
-    /// Overridden by `db` in the config file
-    #[arg(long, default_value = "/var/lib/ytmon/ytmon.db")]
-    db: String,
-}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -59,6 +50,13 @@ async fn main() -> anyhow::Result<()> {
 
     let args = Args::parse();
     let cfg = Arc::new(FileCfg::load(&args.config)?);
+
+    // `compact` is a separate, offline job. It returns here instead of falling
+    // through to the server so no worker, listener or retention task starts.
+    if let Some(Command::Compact) = args.command {
+        compact::run_cli(&cfg.db_or(&args.db), cfg.db_cache_mb())?;
+        return Ok(());
+    }
 
     let listen = cfg.listen_or(&args.listen);
     let db_path = cfg.db_or(&args.db);
