@@ -178,9 +178,16 @@ redb 删除/过期行只把页标成空闲，容器盘上的文件不会变小�
 
 ```bash
 # 先停服务（文件锁只有一个持有者），并确认同目录可用空间 ≥ 库文件的 20% + 128 MiB
-systemctl stop ytmon-server
+# 服务管理命令按发行版选：CT1166 是 Alpine + OpenRC（rc-service），
+# Debian/Ubuntu 用 systemctl
+rc-service ytmon-server stop
 /usr/local/bin/ytmon-server compact --db /var/lib/ytmon/ytmon.db
-systemctl start ytmon-server
+rc-service ytmon-server start
+
+# systemd 机器等价写法
+# systemctl stop ytmon-server
+# /usr/local/bin/ytmon-server compact --db /var/lib/ytmon/ytmon.db
+# systemctl start ytmon-server
 ```
 
 它会打印压缩前后的文件大小与回收字节数，成功退出码 0。`--db` 也可以省略或被
