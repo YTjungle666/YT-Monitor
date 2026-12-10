@@ -177,7 +177,7 @@ redb 删除/过期行只把页标成空闲，容器盘上的文件不会变小�
 高于活跃数据时，用一次离线压缩把空闲页真正还回去：
 
 ```bash
-# 先停服务（文件锁只有一个持有者），并确认同目录可用空间 ≥ 2 × 库文件大小
+# 先停服务（文件锁只有一个持有者），并确认同目录可用空间 ≥ 库文件的 20% + 128 MiB
 systemctl stop ytmon-server
 /usr/local/bin/ytmon-server compact --db /var/lib/ytmon/ytmon.db
 systemctl start ytmon-server
@@ -193,9 +193,10 @@ systemctl start ytmon-server
 安全边界：
 
 - 只打开已存在的库（`Builder::open`，不是 `create`），路径写错只会报错，不会造一个空库；
-- 先校验库存在、可读写、同目录可用空间 ≥ 2 × 库文件大小，不足时直接拒绝并说明差多少；
+- 先校验库存在、可读写、同目录可用空间 ≥ 库文件的 20% + 128 MiB（实测峰值：原地搬页，库 ≥ 4 MB 时文件不涨；小库最多涨一个 2 MiB region），不足时直接拒绝并说明差多少；
 - 服务在跑时明确报「DB 锁被持有，先停 ytmon-server」，不重试、不阻塞；
-- 不动 schema、表定义与 retention 行为，失败不会删除原库。
+- 不动 schema、表定义与 retention 行为，失败不会删除原库；
+- 它是多次提交的原地搬页，跑到一半被杀或断电可能让库需要 `repair`，所以必须停服务、别中途打断，跑完再起服务。
 
 ## 在线更新（`/update`）
 
