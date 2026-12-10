@@ -22,9 +22,13 @@
 //! never used for arithmetic that would be wrong.
 
 use anyhow::Result;
-use redb::{Database, ReadableTable, TableDefinition};
+use redb::{Builder, Database, ReadableTable, TableDefinition};
 use std::sync::Arc;
 use ytmon_core::{fnv1a64, series_key, Batch};
+
+use crate::db_cache;
+
+pub const DEFAULT_DB_CACHE_MB: u32 = db_cache::DEFAULT_MB;
 
 const T_SERIES: TableDefinition<u64, &str> = TableDefinition::new("series");
 const T_RAW: TableDefinition<[u8; 16], f64> = TableDefinition::new("raw");
@@ -87,7 +91,23 @@ fn unpack_ts(k: [u8; 16]) -> i64 {
 
 impl Store {
     pub fn open(path: &str) -> Result<Self> {
-        let db = Database::create(path)?;
+        Self::open_with_cache_budget(path, DEFAULT_DB_CACHE_MB)
+    }
+
+    /// Open the store with an explicit redb page-cache budget in MiB.
+    pub fn open_with_cache(path: &str, cache_mb: u32) -> Result<Self> {
+        let cache_mb = db_cache::effective_mb(Some(cache_mb));
+        if cache_mb == DEFAULT_DB_CACHE_MB {
+            Self::open(path)
+        } else {
+            Self::open_with_cache_budget(path, cache_mb)
+        }
+    }
+
+    fn open_with_cache_budget(path: &str, cache_mb: u32) -> Result<Self> {
+        let mut builder = Builder::new();
+        builder.set_cache_size(db_cache::bytes(cache_mb));
+        let db = builder.create(path)?;
         let w = db.begin_write()?;
         {
             w.open_table(T_SERIES)?;
@@ -769,6 +789,7 @@ impl Store {
         self.points(key, from, to, res)
     }
 }
+
 /// Wall-clock seconds. Used for liveness marks, which must not inherit an
 /// agent's clock.
 fn now_secs() -> i64 {
@@ -833,6 +854,30 @@ mod tests {
         assert_eq!(
             store.history("ct:413|pve.status", 0, 3_000).unwrap(),
             vec![(2_000, 1.0)]
+        );
+
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn small_cache_store_round_trips() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ytmon-small-cache-{}-{stamp}.db",
+            std::process::id()
+        ));
+        let store = Store::open_with_cache(path.to_str().unwrap(), 8).unwrap();
+
+        let mut batch = Batch::new("ct:413", Some(413), 1);
+        batch.push(ytmon_core::Sample::new("pve.status", 1_000, 42.0));
+        store.ingest_passive(&batch).unwrap();
+        assert_eq!(
+            store.history("ct:413|pve.status", 0, 2_000).unwrap(),
+            vec![(1_000, 42.0)]
         );
 
         drop(store);
