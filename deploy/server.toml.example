@@ -3,6 +3,7 @@
 
 listen = "0.0.0.0:9180"
 db = "/var/lib/ytmon/ytmon.db"
+db_cache_mb = 64                            # redb 页缓存 MiB（默认 64，限制在 8..=128）
 
 # --- PVE 只读发现：让"所有 CT/VM"包含没装 agent 的机器 ---
 pve_base = "https://pve.example.com:8006"

@@ -15,6 +15,7 @@
 mod alert;
 mod api;
 mod config;
+mod db_cache;
 mod probe;
 mod pve;
 mod report;
@@ -65,8 +66,14 @@ async fn main() -> anyhow::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
 
-    let store = Store::open(&db_path)?;
-    tracing::info!(db = %db_path, series = store.series_count()?, "store opened");
+    let db_cache_mb = cfg.db_cache_mb();
+    let store = Store::open_with_cache(&db_path, db_cache_mb)?;
+    tracing::info!(
+        db = %db_path,
+        cache_mb = db_cache_mb,
+        series = store.series_count()?,
+        "store opened"
+    );
 
     let pve_guests: Arc<RwLock<Vec<pve::Guest>>> = Arc::new(RwLock::new(Vec::new()));
 

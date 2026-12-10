@@ -65,6 +65,7 @@ EOF
 listen = "0.0.0.0:9180"
 extra_listen = "0.0.0.0:80"                 # 看板走 80，ingest 保留自己的端口
 db = "/var/lib/ytmon/ytmon.db"
+db_cache_mb = 64                            # redb 页缓存 MiB（默认 64，限制在 8..=128）
 
 pve_base = "https://pve.example.com:8006"   # 只读发现没装 agent 的 CT/VM
 pve_node = "pve"

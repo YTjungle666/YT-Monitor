@@ -4,6 +4,7 @@
 //! and serves, with discovery and probes disabled. That keeps "empty config"
 //! a valid, safe state rather than a startup failure.
 
+use crate::db_cache::effective_mb;
 use crate::probe::ProbeCfg;
 use crate::pve;
 use serde::Deserialize;
@@ -86,6 +87,8 @@ pub struct SnmpTrapCfg {
 pub struct FileCfg {
     pub listen: Option<String>,
     pub db: Option<String>,
+    /// redb page-cache budget in MiB (default 64, clamped to 8..=128).
+    pub db_cache_mb: Option<u32>,
     /// e.g. https://pve.example.com:8006
     pub pve_base: Option<String>,
     /// e.g. pve
@@ -165,6 +168,10 @@ impl FileCfg {
 
     pub fn db_or(&self, fallback: &str) -> String {
         self.db.clone().unwrap_or_else(|| fallback.to_string())
+    }
+
+    pub fn db_cache_mb(&self) -> u32 {
+        effective_mb(self.db_cache_mb)
     }
 
     /// Build the PVE discovery config, or `None` when no token file is set or
@@ -319,6 +326,12 @@ impl FileCfg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn db_cache_reads_configured_value() {
+        let cfg: FileCfg = toml::from_str("db_cache_mb = 96").expect("parse db cache");
+        assert_eq!(cfg.db_cache_mb(), 96);
+    }
 
     #[test]
     fn switch_defaults_and_multiple_entries() {
