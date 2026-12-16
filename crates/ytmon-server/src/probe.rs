@@ -7,6 +7,8 @@
 
 use crate::store::Store;
 use serde::Deserialize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use ytmon_core::{Batch, Sample};
 
@@ -68,21 +70,11 @@ pub async fn run(
     interval_secs: u64,
     guests: std::sync::Arc<tokio::sync::RwLock<Vec<crate::pve::Guest>>>,
     pve_enabled: bool,
+    pve_ready: Arc<AtomicBool>,
 ) {
     if probes.is_empty() {
         tracing::info!("no probes configured");
         return;
-    }
-    if pve_enabled {
-        // PVE discovery and this worker start together. Give the first poll a
-        // moment so the first tick does not write name-keyed probe rows that
-        // would never be updated once the guest cache fills.
-        for _ in 0..50 {
-            if !guests.read().await.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
     }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -91,27 +83,41 @@ pub async fn run(
         .build()
         .expect("http client");
 
+    // The guest cache starts empty and a failed discovery leaves it that way.
+    // A probe without an explicit node_id cannot resolve until discovery has
+    // succeeded once, so skip it rather than write its raw name — that name is
+    // exactly the phantom host the PVE reap can never clear. Read the readiness
+    // flag, not the cache: an empty cache cannot be told apart from a cold one.
+    let mut last_warn: Vec<Option<Instant>> = vec![None; probes.len()];
+    let mut validated = false;
     let mut tick = tokio::time::interval(Duration::from_secs(interval_secs.max(10)));
     loop {
         tick.tick().await;
         let ts = now();
-        // Resolve every probe once per tick: a probe aimed at a guest shares
-        // that guest's identity, so its data lands on the same row instead of
-        // a lookalike name. Explicit node_id still wins.
-        let targets: Vec<String> = {
-            let g = guests.read().await;
-            probes
-                .iter()
-                .map(|p| {
-                    p.node_id
-                        .clone()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| crate::pve::resolve_name(g.as_slice(), &p.name))
-                        .unwrap_or_else(|| p.name.clone())
-                })
-                .collect()
-        };
-        for (p, target) in probes.iter().zip(targets) {
+        let ready = pve_enabled && pve_ready.load(Ordering::Relaxed);
+        let g = guests.read().await;
+        // I4: once discovery is usable, warn about probes that still cannot be
+        // resolved, so a name typo surfaces instead of a probe that never runs.
+        if ready && !validated {
+            validate_probes(&probes, &g);
+            validated = true;
+        }
+        let targets: Vec<Option<String>> = probes
+            .iter()
+            .map(|p| resolve_target(p, &g, pve_enabled, ready))
+            .collect();
+        drop(g);
+        for (i, (p, target)) in probes.iter().zip(targets).enumerate() {
+            let Some(target) = target else {
+                if should_warn(&mut last_warn[i]) {
+                    tracing::warn!(
+                        probe = %p.name,
+                        "probe skipped: name matches no unique PVE guest \
+                         (PVE discovery not ready or guest not found)"
+                    );
+                }
+                continue;
+            };
             let o = execute(&client, p).await;
             let kind = p.kind.as_str();
             let mut b = Batch::new(target, None, 0);
@@ -134,6 +140,61 @@ pub async fn run(
             if let Err(e) = outcome {
                 tracing::error!(probe = %p.name, error = %e, "probe ingest failed");
             }
+        }
+    }
+}
+
+/// Decide the series identity for one probe this tick.
+///
+/// Explicit `node_id` always wins and needs no discovery. Otherwise, with PVE
+/// enabled, a probe is written only under the identity its name uniquely
+/// resolves to — never under its raw name, which would split into a phantom
+/// host that reap cannot clear. With discovery off, the name is the only
+/// identity available and is used as-is.
+fn resolve_target(
+    probe: &ProbeCfg,
+    guests: &[crate::pve::Guest],
+    pve_enabled: bool,
+    ready: bool,
+) -> Option<String> {
+    if let Some(id) = probe.node_id.as_deref().filter(|s| !s.is_empty()) {
+        return Some(id.to_string());
+    }
+    if !pve_enabled {
+        return Some(probe.name.clone());
+    }
+    if !ready {
+        return None;
+    }
+    crate::pve::resolve_name(guests, &probe.name)
+}
+
+/// Warn once, after the first usable discovery, for every probe that has no
+/// `node_id` and no unique guest match: it will keep being skipped.
+fn validate_probes(probes: &[ProbeCfg], guests: &[crate::pve::Guest]) {
+    for p in probes {
+        if p.node_id.as_deref().is_some_and(|s| !s.is_empty()) {
+            continue;
+        }
+        if crate::pve::resolve_name(guests, &p.name).is_none() {
+            tracing::warn!(
+                probe = %p.name,
+                "probe has no node_id and its name matches no unique PVE guest; \
+                 it will be skipped until the guest appears or node_id is set"
+            );
+        }
+    }
+}
+
+/// Throttle a repeated skip warning to once per window, so a permanently
+/// unresolvable probe does not WARN every tick. Log throttling only; it never
+/// changes what is probed or stored.
+fn should_warn(last: &mut Option<Instant>) -> bool {
+    match *last {
+        Some(t) if t.elapsed() < Duration::from_secs(300) => false,
+        _ => {
+            *last = Some(Instant::now());
+            true
         }
     }
 }
@@ -263,4 +324,81 @@ pub fn now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pve::Guest;
+
+    fn guest(vmid: u32, name: &str, kind: &str, status: &str) -> Guest {
+        Guest {
+            vmid,
+            name: name.into(),
+            kind: kind.into(),
+            status: status.into(),
+            maxmem: 0,
+            maxdisk: 0,
+            uptime: 0,
+        }
+    }
+
+    fn probe(name: &str, node_id: Option<&str>) -> ProbeCfg {
+        ProbeCfg {
+            name: name.into(),
+            node_id: node_id.map(str::to_string),
+            kind: Kind::Tcp,
+            addr: Some("127.0.0.1:1".into()),
+            url: None,
+            timeout_secs: 1,
+            expect_status: None,
+        }
+    }
+
+    #[test]
+    fn explicit_node_id_wins_without_discovery() {
+        let p = probe("YT-WIN10", Some("vm:1144"));
+        assert_eq!(
+            resolve_target(&p, &[], true, false).as_deref(),
+            Some("vm:1144")
+        );
+    }
+
+    #[test]
+    fn name_resolves_to_the_running_guest_identity() {
+        let p = probe("YT-FnOS", None);
+        let guests = vec![
+            guest(200, "YT-FnOS", "qemu", "stopped"),
+            guest(1233, "YT-FnOS", "qemu", "running"),
+        ];
+        assert_eq!(
+            resolve_target(&p, &guests, true, true).as_deref(),
+            Some("vm:1233")
+        );
+    }
+
+    #[test]
+    fn unresolved_name_is_skipped_not_fallen_back_to_raw_name() {
+        let p = probe("YT-WIN10", None);
+        let guests = vec![guest(413, "YT-Monitor", "lxc", "running")];
+        assert_eq!(resolve_target(&p, &guests, true, true), None);
+        // Cold cache: same outcome, never a raw-name row.
+        assert_eq!(resolve_target(&p, &[], true, false), None);
+    }
+
+    #[test]
+    fn pve_disabled_falls_back_to_the_raw_name() {
+        let p = probe("YT-WIN10", None);
+        assert_eq!(
+            resolve_target(&p, &[], false, false).as_deref(),
+            Some("YT-WIN10")
+        );
+    }
+
+    #[test]
+    fn not_ready_skips_even_with_a_warm_cache() {
+        let p = probe("YT-FnOS", None);
+        let guests = vec![guest(1233, "YT-FnOS", "qemu", "running")];
+        assert_eq!(resolve_target(&p, &guests, true, false), None);
+    }
 }

@@ -5,9 +5,11 @@
 //! Uses a PVEAuditor token — GET only. If the token ever gains write rights
 //! that is a PVE-side mistake, not something this code does.
 
-use crate::probe::now;
+use crate::probe::{now, ProbeCfg};
 use crate::store::Store;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -192,7 +194,13 @@ pub async fn period_traffic(
     Ok(PeriodTraffic { guests: out })
 }
 
-pub async fn run(store: Store, cfg: Cfg, cache: Arc<RwLock<Vec<Guest>>>) {
+pub async fn run(
+    store: Store,
+    cfg: Cfg,
+    cache: Arc<RwLock<Vec<Guest>>>,
+    probes: Vec<ProbeCfg>,
+    ready: Arc<AtomicBool>,
+) {
     let client = match reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
         .timeout(Duration::from_secs(15))
@@ -205,11 +213,15 @@ pub async fn run(store: Store, cfg: Cfg, cache: Arc<RwLock<Vec<Guest>>>) {
         }
     };
 
-    let mut tick = tokio::time::interval(Duration::from_secs(cfg.interval_secs.max(30)));
+    // Sleep-driven loop: a failed discovery retries on a short backoff instead
+    // of waiting a full interval; a good one returns to the steady cadence. The
+    // first pass runs immediately so the guest cache fills without a tick delay.
+    let steady = Duration::from_secs(cfg.interval_secs.max(30));
+    let mut failures: u32 = 0;
+    let mut pins_validated = false;
     loop {
-        tick.tick().await;
-        match fetch(&client, &cfg).await {
-            Ok(guests) => {
+        let ok = match fetch(&client, &cfg).await {
+            Ok(guests) if !guests.is_empty() => {
                 let ts = now();
                 let mut failed = 0usize;
                 for g in &guests {
@@ -250,10 +262,129 @@ pub async fn run(store: Store, cfg: Cfg, cache: Arc<RwLock<Vec<Guest>>>) {
                 }
                 tracing::info!(guests = guests.len(), failed, "pve discovery ok");
                 reap(&store, &guests, &cfg);
-                *cache.write().await = guests;
+                reconcile_orphans(&store, &guests, &probes);
+                if !pins_validated {
+                    validate_pins(&probes, &guests);
+                    pins_validated = true;
+                }
+                let mut guard = cache.write().await;
+                apply_discovery(&mut guard, guests);
+                drop(guard);
+                ready.store(true, Ordering::Relaxed);
+                true
             }
-            Err(e) => tracing::warn!(error = %e, "pve discovery failed"),
+            Ok(empty) => {
+                tracing::warn!(
+                    guests = empty.len(),
+                    "pve discovery returned no guests; keeping the last good cache"
+                );
+                false
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "pve discovery failed");
+                false
+            }
+        };
+        let delay = if ok {
+            failures = 0;
+            steady
+        } else {
+            let d = backoff_after(failures);
+            failures = failures.saturating_add(1);
+            d
+        };
+        tokio::time::sleep(delay).await;
+    }
+}
+
+/// Backoff after consecutive failed discoveries: 5 → 10 → 20 → 30 s cap, so a
+/// broken PVE API is retried soon without hammering it on every tick.
+fn backoff_after(failures: u32) -> Duration {
+    Duration::from_secs(match failures {
+        0 => 5,
+        1 => 10,
+        2 => 20,
+        _ => 30,
+    })
+}
+
+/// Swap in a discovery result only when it is non-empty. An empty list is a
+/// failed or partial fetch, not "every guest disappeared"; keeping the last
+/// good cache lets probes keep resolving through a transient PVE hiccup.
+fn apply_discovery(cache: &mut Vec<Guest>, fetched: Vec<Guest>) -> bool {
+    if fetched.is_empty() {
+        return false;
+    }
+    *cache = fetched;
+    true
+}
+
+/// Drop bare-name host rows that hold only probe.* data and are not a probe's
+/// expected identity. This is the phantom left by the old raw-name fallback: it
+/// has no ct:/vm: prefix, so the reap above never touches it, and it freezes as
+/// an always-offline card. Only called on a complete, non-empty discovery so a
+/// partial fetch cannot drop a live host. Idempotent: a dropped host is gone
+/// next round.
+fn reconcile_orphans(store: &Store, guests: &[Guest], probes: &[ProbeCfg]) {
+    let mut expected: HashSet<String> = HashSet::new();
+    for p in probes {
+        match p.node_id.as_deref().filter(|s| !s.is_empty()) {
+            Some(id) => {
+                expected.insert(id.to_string());
+            }
+            None => {
+                if let Some(id) = resolve_name(guests, &p.name) {
+                    expected.insert(id);
+                }
+            }
         }
+    }
+    let Ok(hosts) = store.hosts() else {
+        return;
+    };
+    for host in hosts {
+        if host.starts_with("ct:") || host.starts_with("vm:") || expected.contains(&host) {
+            continue;
+        }
+        let Ok(series) = store.latest_for_host(&host) else {
+            continue;
+        };
+        if series.is_empty() {
+            continue;
+        }
+        let only_probes = series.iter().all(|(key, _)| {
+            key.split('|')
+                .nth(1)
+                .is_some_and(|metric| metric.starts_with("probe."))
+        });
+        if !only_probes {
+            continue;
+        }
+        match store.drop_host(&host) {
+            Ok(n) => tracing::info!(host = %host, series = n, "dropped orphan probe host"),
+            Err(e) => tracing::warn!(host = %host, error = %e, "orphan probe host drop failed"),
+        }
+    }
+}
+
+/// An explicit node_id pins series to an identity. If it is neither a live
+/// ct:/vm: guest this round nor an intentional probe-only `probe:` id, the vmid
+/// was probably changed under it and every write now lands on a stale identity.
+/// Warn once after the first good discovery; the fix is a config edit.
+fn validate_pins(probes: &[ProbeCfg], guests: &[Guest]) {
+    let live: HashSet<String> = guests.iter().map(identity).collect();
+    for p in probes {
+        let Some(id) = p.node_id.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if id.starts_with("probe:") || live.contains(id) {
+            continue;
+        }
+        tracing::warn!(
+            probe = %p.name,
+            node_id = %id,
+            "probe node_id matches no live ct:/vm: guest; check the vmid after any renumbering"
+        );
     }
 }
 
@@ -553,6 +684,64 @@ mod tests {
             .unwrap();
         reap(&store, &guests, &cfg);
         assert!(!store.hosts().unwrap().contains(&"ct:413".to_string()));
+
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn empty_fetch_never_replaces_a_warm_cache() {
+        let mut cache = vec![guest(1144, "YT-WIN10", "qemu", "running")];
+        assert!(!apply_discovery(&mut cache, Vec::new()));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache[0].vmid, 1144);
+
+        assert!(apply_discovery(
+            &mut cache,
+            vec![guest(1233, "YT-FnOS", "qemu", "running")]
+        ));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache[0].vmid, 1233);
+    }
+
+    #[test]
+    fn reconcile_drops_only_bare_probe_only_orphans() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("ytmon-reconcile-{stamp}.db"));
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+
+        // Phantom: a bare name holding only probe data. The YT-WIN10 probe now
+        // resolves to vm:1144, so this row is orphaned.
+        let mut phantom = Batch::new("YT-WIN10", None, 0);
+        phantom.push(ytmon_core::Sample::new("probe.up", 1_000, 1.0).label("kind", "tcp"));
+        store.ingest(&phantom).unwrap();
+
+        // A bare host with a real (non-probe) series must survive.
+        let mut other = Batch::new("router", None, 0);
+        other.push(ytmon_core::Sample::new("net.rx_bytes", 1_000, 1.0));
+        store.ingest(&other).unwrap();
+
+        let guests = vec![guest(1144, "YT-WIN10", "qemu", "stopped")];
+        let probes = vec![ProbeCfg {
+            name: "YT-WIN10".into(),
+            node_id: None,
+            kind: crate::probe::Kind::Tcp,
+            addr: Some("127.0.0.1:3389".into()),
+            url: None,
+            timeout_secs: 1,
+            expect_status: None,
+        }];
+
+        reconcile_orphans(&store, &guests, &probes);
+        let hosts = store.hosts().unwrap();
+        assert!(!hosts.contains(&"YT-WIN10".to_string()), "phantom dropped");
+        assert!(
+            hosts.contains(&"router".to_string()),
+            "non-probe host stays"
+        );
 
         drop(store);
         let _ = std::fs::remove_file(&path);

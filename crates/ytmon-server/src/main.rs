@@ -74,10 +74,19 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let pve_guests: Arc<RwLock<Vec<pve::Guest>>> = Arc::new(RwLock::new(Vec::new()));
+    // Set by the first complete PVE discovery. Probes without an explicit
+    // node_id wait for it instead of guessing a raw-name identity.
+    let pve_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let pve_on = if let Some(pcfg) = cfg.pve_cfg() {
         tracing::info!(node = %pcfg.node, base = %pcfg.base, "pve discovery enabled");
-        tokio::spawn(pve::run(store.clone(), pcfg, pve_guests.clone()));
+        tokio::spawn(pve::run(
+            store.clone(),
+            pcfg,
+            pve_guests.clone(),
+            cfg.probes.clone(),
+            pve_ready.clone(),
+        ));
         true
     } else {
         false
@@ -91,6 +100,7 @@ async fn main() -> anyhow::Result<()> {
             cfg.probe_interval(),
             pve_guests.clone(),
             pve_on,
+            pve_ready.clone(),
         ));
     }
 
