@@ -186,12 +186,15 @@ fn validate_probes(probes: &[ProbeCfg], guests: &[crate::pve::Guest]) {
     }
 }
 
+/// Skip-warning throttle window: one WARN per probe per 5 minutes.
+const SKIP_WARN_WINDOW: Duration = Duration::from_secs(300);
+
 /// Throttle a repeated skip warning to once per window, so a permanently
 /// unresolvable probe does not WARN every tick. Log throttling only; it never
 /// changes what is probed or stored.
 fn should_warn(last: &mut Option<Instant>) -> bool {
     match *last {
-        Some(t) if t.elapsed() < Duration::from_secs(300) => false,
+        Some(t) if t.elapsed() < SKIP_WARN_WINDOW => false,
         _ => {
             *last = Some(Instant::now());
             true

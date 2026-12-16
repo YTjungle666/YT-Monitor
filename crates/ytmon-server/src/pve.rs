@@ -218,7 +218,7 @@ pub async fn run(
     // first pass runs immediately so the guest cache fills without a tick delay.
     let steady = Duration::from_secs(cfg.interval_secs.max(30));
     let mut failures: u32 = 0;
-    let mut pins_validated = false;
+    let mut pins_warned: HashSet<String> = HashSet::new();
     loop {
         let ok = match fetch(&client, &cfg).await {
             Ok(guests) if !guests.is_empty() => {
@@ -263,10 +263,7 @@ pub async fn run(
                 tracing::info!(guests = guests.len(), failed, "pve discovery ok");
                 reap(&store, &guests, &cfg);
                 reconcile_orphans(&store, &guests, &probes);
-                if !pins_validated {
-                    validate_pins(&probes, &guests);
-                    pins_validated = true;
-                }
+                validate_pins(&probes, &guests, &mut pins_warned);
                 let mut guard = cache.write().await;
                 apply_discovery(&mut guard, guests);
                 drop(guard);
@@ -297,15 +294,14 @@ pub async fn run(
     }
 }
 
+/// Backoff after consecutive failed discoveries, capped at the last entry.
+const BACKOFF_SECS: [u64; 4] = [5, 10, 20, 30];
+
 /// Backoff after consecutive failed discoveries: 5 → 10 → 20 → 30 s cap, so a
 /// broken PVE API is retried soon without hammering it on every tick.
 fn backoff_after(failures: u32) -> Duration {
-    Duration::from_secs(match failures {
-        0 => 5,
-        1 => 10,
-        2 => 20,
-        _ => 30,
-    })
+    let idx = (failures as usize).min(BACKOFF_SECS.len() - 1);
+    Duration::from_secs(BACKOFF_SECS[idx])
 }
 
 /// Swap in a discovery result only when it is non-empty. An empty list is a
@@ -360,6 +356,12 @@ fn reconcile_orphans(store: &Store, guests: &[Guest], probes: &[ProbeCfg]) {
         if !only_probes {
             continue;
         }
+        // Only drop a bare name that collides with a current guest — that is
+        // the leftover phantom. A bare probe-only host that resolves to no
+        // guest is a legitimate non-PVE target and keeps its history.
+        if resolve_name(guests, &host).is_none() {
+            continue;
+        }
         match store.drop_host(&host) {
             Ok(n) => tracing::info!(host = %host, series = n, "dropped orphan probe host"),
             Err(e) => tracing::warn!(host = %host, error = %e, "orphan probe host drop failed"),
@@ -370,9 +372,18 @@ fn reconcile_orphans(store: &Store, guests: &[Guest], probes: &[ProbeCfg]) {
 /// An explicit node_id pins series to an identity. If it is neither a live
 /// ct:/vm: guest this round nor an intentional probe-only `probe:` id, the vmid
 /// was probably changed under it and every write now lands on a stale identity.
-/// Warn once after the first good discovery; the fix is a config edit.
-fn validate_pins(probes: &[ProbeCfg], guests: &[Guest]) {
+/// Re-checked on every good discovery so a renumber is caught mid-run instead of
+/// only at startup. `warned` holds the ids already reported: a pin warns once
+/// while stale, and leaving/returning to live re-arms it for a future failure.
+/// Returns the probe names warned this round.
+fn validate_pins(
+    probes: &[ProbeCfg],
+    guests: &[Guest],
+    warned: &mut HashSet<String>,
+) -> Vec<String> {
     let live: HashSet<String> = guests.iter().map(identity).collect();
+    let mut current: HashSet<String> = HashSet::new();
+    let mut fresh: Vec<String> = Vec::new();
     for p in probes {
         let Some(id) = p.node_id.as_deref().filter(|s| !s.is_empty()) else {
             continue;
@@ -380,12 +391,18 @@ fn validate_pins(probes: &[ProbeCfg], guests: &[Guest]) {
         if id.starts_with("probe:") || live.contains(id) {
             continue;
         }
-        tracing::warn!(
-            probe = %p.name,
-            node_id = %id,
-            "probe node_id matches no live ct:/vm: guest; check the vmid after any renumbering"
-        );
+        current.insert(id.to_string());
+        if warned.insert(id.to_string()) {
+            fresh.push(p.name.clone());
+            tracing::warn!(
+                probe = %p.name,
+                node_id = %id,
+                "probe node_id matches no live ct:/vm: guest; check the vmid after any renumbering"
+            );
+        }
     }
+    warned.retain(|id| current.contains(id));
+    fresh
 }
 
 async fn fetch(client: &reqwest::Client, cfg: &Cfg) -> anyhow::Result<Vec<Guest>> {
@@ -745,5 +762,88 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reconcile_keeps_unresolvable_bare_probe_host() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("ytmon-reconcile-nonpve-{stamp}.db"));
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+
+        // A legitimate non-PVE target: bare name, probe-only, resolves to no
+        // guest. It must keep its history.
+        let mut router = Batch::new("router", None, 0);
+        router.push(ytmon_core::Sample::new("probe.up", 1_000, 1.0).label("kind", "icmp"));
+        store.ingest(&router).unwrap();
+
+        // Phantom: bare name that does resolve to a current guest.
+        let mut phantom = Batch::new("YT-WIN10", None, 0);
+        phantom.push(ytmon_core::Sample::new("probe.up", 1_000, 1.0).label("kind", "tcp"));
+        store.ingest(&phantom).unwrap();
+
+        let guests = vec![guest(1144, "YT-WIN10", "qemu", "stopped")];
+        reconcile_orphans(&store, &guests, &[]);
+
+        let hosts = store.hosts().unwrap();
+        assert!(
+            hosts.contains(&"router".to_string()),
+            "unresolvable bare probe host stays"
+        );
+        assert!(
+            !hosts.contains(&"YT-WIN10".to_string()),
+            "bare name colliding with a guest is dropped"
+        );
+
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn backoff_grows_then_caps() {
+        assert_eq!(backoff_after(0), Duration::from_secs(5));
+        assert_eq!(backoff_after(1), Duration::from_secs(10));
+        assert_eq!(backoff_after(2), Duration::from_secs(20));
+        assert_eq!(backoff_after(3), Duration::from_secs(30));
+        assert_eq!(backoff_after(99), Duration::from_secs(30));
+    }
+
+    fn pin(name: &str, id: &str) -> ProbeCfg {
+        ProbeCfg {
+            name: name.into(),
+            node_id: Some(id.into()),
+            kind: crate::probe::Kind::Tcp,
+            addr: Some("127.0.0.1:1".into()),
+            url: None,
+            timeout_secs: 1,
+            expect_status: None,
+        }
+    }
+
+    #[test]
+    fn validate_pins_warns_once_and_rearms_after_recovery() {
+        let probes = vec![pin("win", "vm:1144")];
+        let gone = vec![guest(200, "YT-FnOS", "qemu", "stopped")];
+        let mut warned = HashSet::new();
+
+        // Live: no warning, nothing tracked.
+        assert!(validate_pins(&probes, &fleet(), &mut warned).is_empty());
+        assert!(warned.is_empty());
+
+        // Vanished: warn once, then stay quiet while still missing.
+        assert_eq!(validate_pins(&probes, &gone, &mut warned), vec!["win"]);
+        assert!(validate_pins(&probes, &gone, &mut warned).is_empty());
+
+        // Back to live: re-armed.
+        assert!(validate_pins(&probes, &fleet(), &mut warned).is_empty());
+        assert!(warned.is_empty());
+        assert_eq!(validate_pins(&probes, &gone, &mut warned), vec!["win"]);
+
+        // Intentional probe-only ids never warn.
+        let mut warned = HashSet::new();
+        let pinned = vec![pin("nas", "probe:nas")];
+        assert!(validate_pins(&pinned, &gone, &mut warned).is_empty());
     }
 }

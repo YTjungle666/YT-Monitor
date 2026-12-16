@@ -81,6 +81,7 @@ stale_host_days = 0          # 0 = 关机的主机不丢历史
 
 [[probes]]
 name = "nas"
+node_id = "probe:nas"            # 非 PVE guest 的独立探针必须显式写 node_id
 kind = "icmp"
 addr = "192.0.2.30"
 
@@ -116,6 +117,11 @@ VM/Windows 取不到时服务端按 `server.toml` 里的 `[[agents]] name` 匹�
 `[[agents]]` 的 `name` 要与 PVE 里的 guest 名一致：服务端用它校验上报的
 ctid，挡住拿错 token 的机器。PVE 里改名后要同步这里，或直接写 `node_id`
 固定身份；不在 PVE 清单里的主机（如 `host:pve`）必须写 `node_id`。
+
+PVE 模式开启时，目标不是 PVE guest 的独立探针必须显式写 `node_id`（如
+`node_id = "probe:nas"`），否则会被跳过，其历史 probe-only 行也可能被
+reconcile 清理。pin 了 `node_id` 的探针在 vmid 重编号后要手动更新 `node_id`；
+每轮 discovery 会对失效的 pin 输出 WARN 提示。
 
 `/etc/ytmon/rules.toml` —— 每轮重读，改完不用重启；完整示例见 `deploy/rules.toml`：
 
